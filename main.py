@@ -2,19 +2,22 @@
 """
 Advanced Telegram Quiz Bot - Complete Edition
 Features:
-  - Multiple quiz sets — inline picker to choose which one to run
-  - Per-quiz configurable timer (10–120s)
+  - Quiz card after creation (like QuizBot screenshot: title, Qs, timer, shuffle + action buttons)
+  - "Start quiz in group" → instructions + deep-link
+  - Forum/topic group support — run /startquiz INSIDE a topic → quiz starts in that section only
+  - Timer choices: 15s, 30s, 1 min, 2 min, 5 min
+  - Shuffle toggle (questions + stored per quiz)
+  - Multiple quiz sets — no "which set?" prompt confusion in group
   - Photo questions — image shown before poll
-  - Question creation via forwarded Telegram quiz polls (auto-parsed)
-  - Manual question creation (text + options + optional photo)
-  - Live "recording answers" indicator during poll
+  - Forward Telegram quiz polls (auto-parsed)
+  - Manual question creation
+  - Live "recording answers" indicator
   - First-answer-wins, duplicate-tap protection
   - Per-question stats after each question closes
   - Top-15 final leaderboard with medals
-  - Forum/topic group support (each topic is independent)
 """
 
-import asyncio, json, logging, os, sys, time
+import asyncio, json, logging, os, sys, time, random
 from typing import Optional, Dict, List, Tuple
 
 import aiosqlite
@@ -35,19 +38,27 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-8s | 
 logging.getLogger("aiogram").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN     = os.getenv("BOT_TOKEN", "")
-DATABASE_URL  = os.getenv("DATABASE_URL", "quiz_bot.db")
-DEFAULT_TIMER = int(os.getenv("QUESTION_TIMER", "20"))
-DELAY         = float(os.getenv("BETWEEN_DELAY", "3"))
-SUPER_ADMINS  = [int(x) for x in os.getenv("SUPER_ADMINS", "").split(",") if x.strip().isdigit()]
-DB_PATH       = DATABASE_URL.replace("sqlite+aiosqlite:///", "").replace("sqlite:///", "") \
-                             .replace("sqlite+aiosqlite:////", "/").replace("sqlite:////", "/")
+BOT_TOKEN    = os.getenv("BOT_TOKEN", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "quiz_bot.db")
+DELAY        = float(os.getenv("BETWEEN_DELAY", "3"))
+SUPER_ADMINS = [int(x) for x in os.getenv("SUPER_ADMINS", "").split(",") if x.strip().isdigit()]
+DB_PATH      = DATABASE_URL.replace("sqlite+aiosqlite:///","").replace("sqlite:///","") \
+                            .replace("sqlite+aiosqlite:////","/").replace("sqlite:////","/")
 
-MIN_TIMER = 10
-MAX_TIMER = 120
+# ── Timer options (displayed label, seconds) ──
+TIMER_OPTIONS = [
+    ("⚡ 15s",    15),
+    ("30s",       30),
+    ("⏱ 1 min",  60),
+    ("2 min",    120),
+    ("🐢 5 min", 300),
+]
+DEFAULT_TIMER = 30
 
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN not set!")
+
+BOT_USERNAME = ""   # filled at startup
 
 # ── Spam guard ──
 _spam: Dict[int, float] = {}
@@ -63,10 +74,14 @@ def thread_id(msg: Message):
 def thread_id_cb(cb: CallbackQuery):
     return cb.message.message_thread_id if cb.message and cb.message.is_topic_message else None
 
-# ── Formatting helpers ──
+# ── Formatting ──
 def acc(c, t): return round(c * 100 / t, 1) if t else 0.0
-RANK = {1: "🥇", 2: "🥈", 3: "🥉"}
+RANK = {1:"🥇", 2:"🥈", 3:"🥉"}
 def remoji(r): return RANK.get(r, f"{r}.")
+
+def timer_label(s: int) -> str:
+    if s < 60: return f"{s}s"
+    return f"{s//60} min" if s % 60 == 0 else f"{s//60}m {s%60}s"
 
 def leaderboard_text(rows):
     if not rows: return "📊 <b>No participants scored.</b>"
@@ -76,9 +91,39 @@ def leaderboard_text(rows):
         t = r['correct'] + r['wrong']
         lines.append(
             f"{remoji(i)} <b>{name}</b>\n"
-            f"   🎯 Score: <b>{r['score']}</b> pts  │  ✅ {r['correct']}  ❌ {r['wrong']}  │  📈 {acc(r['correct'], t)}%"
+            f"   🎯 Score: <b>{r['score']}</b> pts  │  ✅ {r['correct']}  ❌ {r['wrong']}  │  📈 {acc(r['correct'],t)}%"
         )
     return "\n".join(lines)
+
+def make_quiz_card_text(quiz: dict, cnt: int) -> str:
+    tl   = timer_label(quiz.get("timer", DEFAULT_TIMER))
+    shuf = "shuffle" if quiz.get("shuffle") else "no shuffle"
+    desc = quiz.get("description") or "Nobody answered"
+    return (
+        f"👍 <b>Quiz created.</b>\n\n"
+        f"<b>{quiz['title']}</b>   <i>{desc}</i>\n"
+        f"✏️ {cnt} question{'s' if cnt != 1 else ''}  ·  "
+        f"🕐 {tl}  ·  "
+        f"{'🔀' if quiz.get('shuffle') else '↕️'} {shuf}"
+    )
+
+def make_quiz_card(quiz: dict, cnt: int) -> InlineKeyboardMarkup:
+    qid = quiz["id"]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ Start this quiz",     callback_data=f"card:start:{qid}")],
+        [InlineKeyboardButton(text="🏘 Start quiz in group",  callback_data=f"card:ingroup:{qid}")],
+        [InlineKeyboardButton(text="🔗 Share quiz",           switch_inline_query=f"quiz_{qid}")],
+        [InlineKeyboardButton(text="✏️ Edit quiz",            callback_data=f"card:edit:{qid}")],
+        [InlineKeyboardButton(text="📊 Quiz stats",           callback_data=f"card:stats:{qid}")],
+    ])
+
+def _timer_keyboard(prefix: str) -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for label, secs in TIMER_OPTIONS:
+        row.append(InlineKeyboardButton(text=label, callback_data=f"{prefix}:{secs}"))
+        if len(row) == 3: rows.append(row); row = []
+    if row: rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -99,7 +144,8 @@ class DB:
             owner_id    INTEGER NOT NULL,
             title       TEXT    NOT NULL,
             description TEXT,
-            timer       INTEGER DEFAULT 20,
+            timer       INTEGER DEFAULT 30,
+            shuffle     INTEGER DEFAULT 0,
             created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS questions(
@@ -121,7 +167,7 @@ class DB:
             status       TEXT    DEFAULT 'running',
             question_ids TEXT    NOT NULL,
             current_idx  INTEGER DEFAULT 0,
-            timer        INTEGER DEFAULT 20,
+            timer        INTEGER DEFAULT 30,
             started_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
             ended_at     DATETIME
         );
@@ -161,13 +207,12 @@ class DB:
         if self.c: await self.c.close()
 
     # ── Quizzes ──
-    async def create_quiz(self, owner_id, title, desc=None, timer=DEFAULT_TIMER):
+    async def create_quiz(self, owner_id, title, desc=None, timer=DEFAULT_TIMER, shuffle=0):
         cur = await self.c.execute(
-            "INSERT INTO quizzes(owner_id,title,description,timer) VALUES(?,?,?,?)",
-            (owner_id, title, desc, timer)
+            "INSERT INTO quizzes(owner_id,title,description,timer,shuffle) VALUES(?,?,?,?,?)",
+            (owner_id, title, desc, timer, shuffle)
         )
-        await self.c.commit()
-        return cur.lastrowid
+        await self.c.commit(); return cur.lastrowid
 
     async def get_quiz(self, qid):
         cur = await self.c.execute("SELECT * FROM quizzes WHERE id=?", (qid,))
@@ -175,17 +220,20 @@ class DB:
         return dict(row) if row else None
 
     async def get_user_quizzes(self, uid):
-        cur = await self.c.execute(
-            "SELECT * FROM quizzes WHERE owner_id=? ORDER BY id DESC", (uid,)
-        )
+        cur = await self.c.execute("SELECT * FROM quizzes WHERE owner_id=? ORDER BY id DESC", (uid,))
         return [dict(r) for r in await cur.fetchall()]
 
     async def delete_quiz(self, qid, uid):
-        cur = await self.c.execute(
-            "DELETE FROM quizzes WHERE id=? AND owner_id=?", (qid, uid)
-        )
+        cur = await self.c.execute("DELETE FROM quizzes WHERE id=? AND owner_id=?", (qid, uid))
+        await self.c.commit(); return cur.rowcount > 0
+
+    async def update_quiz_timer(self, qid, timer):
+        await self.c.execute("UPDATE quizzes SET timer=? WHERE id=?", (timer, qid))
         await self.c.commit()
-        return cur.rowcount > 0
+
+    async def update_quiz_shuffle(self, qid, shuffle):
+        await self.c.execute("UPDATE quizzes SET shuffle=? WHERE id=?", (shuffle, qid))
+        await self.c.commit()
 
     # ── Questions ──
     async def add_question(self, quiz_id, question, options, answer_idx, explanation=None, photo_id=None):
@@ -196,28 +244,21 @@ class DB:
             " VALUES(?,?,?,?,?,?,?)",
             (quiz_id, question, json.dumps(options), answer_idx, explanation, photo_id, pos)
         )
-        await self.c.commit()
-        return cur.lastrowid
+        await self.c.commit(); return cur.lastrowid
 
     async def get_questions(self, quiz_id):
-        cur = await self.c.execute(
-            "SELECT * FROM questions WHERE quiz_id=? ORDER BY position", (quiz_id,)
-        )
+        cur = await self.c.execute("SELECT * FROM questions WHERE quiz_id=? ORDER BY position", (quiz_id,))
         rows = await cur.fetchall()
         result = []
         for r in rows:
-            d = dict(r)
-            d["options"] = json.loads(d["options"])
-            result.append(d)
+            d = dict(r); d["options"] = json.loads(d["options"]); result.append(d)
         return result
 
     async def get_question(self, qid):
         cur = await self.c.execute("SELECT * FROM questions WHERE id=?", (qid,))
         row = await cur.fetchone()
         if not row: return None
-        d = dict(row)
-        d["options"] = json.loads(d["options"])
-        return d
+        d = dict(row); d["options"] = json.loads(d["options"]); return d
 
     async def count_questions(self, quiz_id):
         cur = await self.c.execute("SELECT COUNT(*) FROM questions WHERE quiz_id=?", (quiz_id,))
@@ -234,8 +275,7 @@ class DB:
             " VALUES(?,?,?,?,?,?)",
             (quiz_id, chat_id, tid, started_by, json.dumps(qids), timer)
         )
-        await self.c.commit()
-        return cur.lastrowid
+        await self.c.commit(); return cur.lastrowid
 
     async def get_active_session(self, chat_id, tid):
         cur = await self.c.execute(
@@ -244,17 +284,13 @@ class DB:
         )
         row = await cur.fetchone()
         if not row: return None
-        d = dict(row)
-        d["question_ids"] = json.loads(d["question_ids"])
-        return d
+        d = dict(row); d["question_ids"] = json.loads(d["question_ids"]); return d
 
     async def get_session(self, sid):
         cur = await self.c.execute("SELECT * FROM sessions WHERE id=?", (sid,))
         row = await cur.fetchone()
         if not row: return None
-        d = dict(row)
-        d["question_ids"] = json.loads(d["question_ids"])
-        return d
+        d = dict(row); d["question_ids"] = json.loads(d["question_ids"]); return d
 
     async def end_session(self, sid, status="finished"):
         await self.c.execute(
@@ -273,12 +309,10 @@ class DB:
 
     async def get_poll(self, poll_id):
         cur = await self.c.execute("SELECT * FROM poll_map WHERE poll_id=?", (poll_id,))
-        row = await cur.fetchone()
-        return dict(row) if row else None
+        row = await cur.fetchone(); return dict(row) if row else None
 
     # ── Answers & Stats ──
     async def record_answer(self, session_id, question_id, user_id, username, first_name, chosen_idx, is_correct):
-        """Returns True if recorded (first answer), False if duplicate tap."""
         try:
             await self.c.execute(
                 "INSERT INTO answers(session_id,question_id,user_id,username,first_name,chosen_idx,is_correct)"
@@ -299,27 +333,24 @@ class DB:
                     "INSERT INTO stats(session_id,user_id,username,first_name,wrong)"
                     " VALUES(?,?,?,?,1)"
                     " ON CONFLICT(session_id,user_id) DO UPDATE SET"
-                    " wrong=wrong+1,"
-                    " username=excluded.username, first_name=excluded.first_name",
+                    " wrong=wrong+1, username=excluded.username, first_name=excluded.first_name",
                     (session_id, user_id, username, first_name)
                 )
-            await self.c.commit()
-            return True
+            await self.c.commit(); return True
         except aiosqlite.IntegrityError:
-            return False  # duplicate tap, silently ignored
+            return False
 
     async def get_q_stats(self, sid, qid):
         cur = await self.c.execute(
             "SELECT SUM(is_correct) as correct, SUM(1-is_correct) as wrong"
-            " FROM answers WHERE session_id=? AND question_id=?",
-            (sid, qid)
+            " FROM answers WHERE session_id=? AND question_id=?", (sid, qid)
         )
         row = await cur.fetchone()
         return {"correct": row[0] or 0, "wrong": row[1] or 0}
 
     async def get_leaderboard(self, sid, limit=15):
         cur = await self.c.execute(
-            "SELECT user_id, username, first_name, correct, wrong, score,"
+            "SELECT user_id,username,first_name,correct,wrong,score,"
             " CASE WHEN (correct+wrong)>0 THEN ROUND(correct*100.0/(correct+wrong),1) ELSE 0 END as accuracy"
             " FROM stats WHERE session_id=? ORDER BY score DESC, accuracy DESC LIMIT ?",
             (sid, limit)
@@ -329,8 +360,7 @@ class DB:
     async def get_summary(self, sid):
         cur = await self.c.execute(
             "SELECT COUNT(DISTINCT user_id) as p, SUM(correct) as tc, SUM(wrong) as tw"
-            " FROM stats WHERE session_id=?",
-            (sid,)
+            " FROM stats WHERE session_id=?", (sid,)
         )
         row = await cur.fetchone()
         return {"participants": row[0] or 0, "total_correct": row[1] or 0, "total_wrong": row[2] or 0}
@@ -343,22 +373,17 @@ SessionKey = Tuple[int, Optional[int]]
 
 class QuizManager:
     def __init__(self, bot, db):
-        self.bot = bot
-        self.db  = db
+        self.bot = bot; self.db = db
         self._tasks: Dict[SessionKey, asyncio.Task] = {}
-        self._locks: Dict[SessionKey, asyncio.Lock] = {}
 
     def key(self, c, t): return (c, t)
-
     def is_active(self, c, t):
-        k = self.key(c, t)
-        task = self._tasks.get(k)
-        return task is not None and not task.done()
+        k = self.key(c, t); t_ = self._tasks.get(k)
+        return t_ is not None and not t_.done()
 
     async def start(self, quiz_id, chat_id, tid, started_by, qids, timer):
         k = self.key(chat_id, tid)
-        if k in self._tasks and not self._tasks[k].done():
-            self._tasks[k].cancel()
+        if k in self._tasks and not self._tasks[k].done(): self._tasks[k].cancel()
         sid = await self.db.create_session(quiz_id, chat_id, tid, started_by, qids, timer)
         self._tasks[k] = asyncio.create_task(self._run(k, sid, qids, timer))
 
@@ -366,22 +391,19 @@ class QuizManager:
         k = self.key(chat_id, tid)
         session = await self.db.get_active_session(chat_id, tid)
         if not session: return False
-        if k in self._tasks and not self._tasks[k].done():
-            self._tasks[k].cancel()
+        if k in self._tasks and not self._tasks[k].done(): self._tasks[k].cancel()
         await self.db.end_session(session["id"], "stopped")
         await self._send_final(chat_id, tid, session["id"], session["question_ids"])
-        self._cleanup(k)
-        return True
+        self._cleanup(k); return True
 
-    async def handle_poll_answer(self, poll_answer: PollAnswer):
-        info = await self.db.get_poll(poll_answer.poll_id)
-        if not info or not poll_answer.option_ids: return
+    async def handle_poll_answer(self, pa: PollAnswer):
+        info = await self.db.get_poll(pa.poll_id)
+        if not info or not pa.option_ids: return
         session = await self.db.get_session(info["session_id"])
         if not session or session["status"] != "running": return
         q = await self.db.get_question(info["question_id"])
         if not q: return
-        u = poll_answer.user
-        chosen = poll_answer.option_ids[0]
+        u = pa.user; chosen = pa.option_ids[0]
         await self.db.record_answer(
             info["session_id"], info["question_id"],
             u.id, u.username or "", u.first_name or "User",
@@ -393,80 +415,66 @@ class QuizManager:
         return await self.bot.send_message(chat_id=chat_id, **kw)
 
     async def _run(self, k: SessionKey, sid: int, qids: List[int], timer: int):
-        chat_id, tid = k
-        total = len(qids)
+        chat_id, tid = k; total = len(qids)
         try:
             for idx, qid in enumerate(qids, 1):
                 s = await self.db.get_session(sid)
                 if not s or s["status"] != "running": break
-
                 q = await self.db.get_question(qid)
                 if not q: continue
 
-                # ── 1. Question header ──
+                # 1. Header
                 try:
                     await self._send(chat_id, tid,
-                        text=f"❓ <b>Question {idx}/{total}</b>  │  ⏱ <b>{timer}s</b> to answer")
-                except Exception as e:
-                    logger.error(f"Header err: {e}")
+                        text=f"❓ <b>Question {idx}/{total}</b>  │  ⏱ <b>{timer_label(timer)}</b>")
+                except Exception as e: logger.error(f"Header err: {e}")
 
-                # ── 2. Photo (if this question has one) ──
+                # 2. Photo
                 if q.get("photo_id"):
                     try:
-                        pkw = dict(
-                            chat_id=chat_id,
-                            photo=q["photo_id"],
-                            caption="🖼 <b>Look at this image carefully before answering!</b>"
-                        )
+                        pkw = dict(chat_id=chat_id, photo=q["photo_id"],
+                                   caption="🖼 <b>Look at this carefully before answering!</b>")
                         if tid: pkw["message_thread_id"] = tid
                         await self.bot.send_photo(**pkw)
-                        await asyncio.sleep(1.5)   # brief pause so users can see photo
-                    except Exception as e:
-                        logger.error(f"Photo err: {e}")
+                        await asyncio.sleep(1.5)
+                    except Exception as e: logger.error(f"Photo err: {e}")
 
-                # ── 3. Native quiz poll ──
+                # 3. Poll
                 pkw = dict(
-                    chat_id=chat_id,
-                    question=q["question"][:300],
-                    options=q["options"],
-                    type="quiz",
-                    correct_option_id=q["answer_idx"],
-                    is_anonymous=False,
-                    open_period=timer,
-                    protect_content=False
+                    chat_id=chat_id, question=q["question"][:300],
+                    options=q["options"], type="quiz",
+                    correct_option_id=q["answer_idx"], is_anonymous=False,
+                    open_period=min(timer, 600), protect_content=False
                 )
                 if q.get("explanation"): pkw["explanation"] = q["explanation"][:200]
                 if tid: pkw["message_thread_id"] = tid
-
                 try:
                     pm = await self.bot.send_poll(**pkw)
                     await self.db.save_poll(pm.poll.id, sid, qid, chat_id, tid)
                 except Exception as e:
-                    logger.error(f"Poll err: {e}")
-                    continue
+                    logger.error(f"Poll err: {e}"); continue
 
-                # ── 4. Live "recording" indicator ──
+                # 4. Recording indicator
                 dot_mid = None
                 try:
-                    dot_msg = await self._send(chat_id, tid,
-                        text=f"🔴 <b>Recording answers…</b>  ⏳ <b>{timer}s</b> remaining\n"
-                             f"<i>Tap an option above — only your first tap counts!</i>")
-                    dot_mid = dot_msg.message_id
-                except Exception as e:
-                    logger.error(f"Dot msg err: {e}")
+                    dm = await self._send(chat_id, tid,
+                        text=f"🔴 <b>Recording answers…</b>  ⏳ <b>{timer_label(timer)}</b>\n"
+                             f"<i>Only your first tap counts!</i>")
+                    dot_mid = dm.message_id
+                except Exception as e: logger.error(f"Dot err: {e}")
 
-                # ── 5. Wait for poll to expire ──
+                # 5. Wait
                 await asyncio.sleep(timer + 1)
 
-                # ── 6. Update dot → closed ──
+                # 6. Close dot
                 if dot_mid:
                     try:
                         await self.bot.edit_message_text(
                             chat_id=chat_id, message_id=dot_mid,
-                            text="⚫ <b>Poll closed.</b> Tallying results…")
+                            text="⚫ <b>Poll closed.</b> Tallying…")
                     except Exception: pass
 
-                # ── 7. Per-question stats ──
+                # 7. Per-question stats
                 try:
                     st  = await self.db.get_q_stats(sid, qid)
                     tot = st["correct"] + st["wrong"]
@@ -475,19 +483,15 @@ class QuizManager:
                               f"✅ Correct : <b>{st['correct']}</b>\n"
                               f"❌ Wrong   : <b>{st['wrong']}</b>\n"
                               f"👥 Total   : <b>{tot}</b>\n"
-                              f"🎯 Accuracy: <b>{acc(st['correct'], tot)}%</b>"))
-                except Exception as e:
-                    logger.error(f"Stats err: {e}")
+                              f"🎯 Accuracy: <b>{acc(st['correct'],tot)}%</b>"))
+                except Exception as e: logger.error(f"Stats err: {e}")
 
-                if idx < total:
-                    await asyncio.sleep(DELAY)
+                if idx < total: await asyncio.sleep(DELAY)
 
-            # ── Wrap up ──
             s = await self.db.get_session(sid)
             if s and s["status"] == "running":
                 await self.db.end_session(sid, "finished")
                 await self._send_final(chat_id, tid, sid, qids)
-
         except asyncio.CancelledError:
             logger.info(f"Quiz cancelled: {k}")
         except Exception as e:
@@ -500,7 +504,7 @@ class QuizManager:
     async def _send_final(self, chat_id, tid, sid, qids):
         try:
             sm = await self.db.get_summary(sid)
-            lb = await self.db.get_leaderboard(sid, limit=15)
+            lb = await self.db.get_leaderboard(sid, 15)
             tc, tw = sm["total_correct"], sm["total_wrong"]
             await self._send(chat_id, tid,
                 text=(f"🎉 <b>QUIZ FINISHED!</b>\n\n"
@@ -510,12 +514,9 @@ class QuizManager:
                       f"🎯 Overall Acc  : <b>{acc(tc, tc+tw)}%</b>"))
             await asyncio.sleep(1)
             await self._send(chat_id, tid, text=leaderboard_text(lb))
-        except Exception as e:
-            logger.error(f"Final err: {e}")
+        except Exception as e: logger.error(f"Final err: {e}")
 
-    def _cleanup(self, k):
-        self._tasks.pop(k, None)
-        self._locks.pop(k, None)
+    def _cleanup(self, k): self._tasks.pop(k, None)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -536,23 +537,15 @@ def dm_allowed(uid): return not SUPER_ADMINS or uid in SUPER_ADMINS
 #  FSM STATES
 # ══════════════════════════════════════════════════════════════
 class CQ(StatesGroup):
-    """Create Quiz flow."""
-    title       = State()
-    description = State()
-    timer       = State()
+    title = State(); description = State(); timer = State(); shuffle = State()
 
 class AQ(StatesGroup):
-    """Add Question flow."""
-    pick_quiz   = State()   # only if user has multiple quizzes
-    method      = State()   # manual or forward-poll
-    # ── manual flow ──
-    photo       = State()
-    question    = State()
-    options     = State()
-    answer      = State()
-    explanation = State()
-    # ── forward-poll flow ──
+    method = State(); photo = State(); question = State()
+    options = State(); answer = State(); explanation = State()
     awaiting_poll = State()
+
+class EditQ(StatesGroup):
+    new_timer = State()
 
 
 # ══════════════════════════════════════════════════════════════
@@ -562,50 +555,32 @@ router = Router()
 qm: Optional[QuizManager] = None
 db: Optional[DB]           = None
 
-HELP = """🤖 <b>Quiz Bot — Complete Feature Guide</b>
+HELP = """🤖 <b>Quiz Bot — Guide</b>
 
 <b>📝 Create &amp; Manage (DM only):</b>
-/newquiz           — Create a new quiz set
-/myquizzes         — List all your quiz sets
-/addq              — Add questions to a quiz set
-/deletequiz &lt;id&gt;  — Delete a quiz set
+/newquiz          — Create a new quiz set
+/myquizzes        — List all your quiz sets
+/addq             — Add questions to a quiz set
+/deletequiz &lt;id&gt; — Delete a quiz set
 
-<b>🎮 Run Quiz (Group only — admins):</b>
-/startquiz  — Pick a quiz set from your list &amp; start it
-/stopquiz   — Stop running quiz &amp; show leaderboard now
+<b>🎮 Run Quiz (Group — admins only):</b>
+/startquiz  — Start a quiz in <b>this section/topic</b>
+/stopquiz   — Stop running quiz &amp; show leaderboard
 
-<b>ℹ️ Other:</b>
-/help   — This message
-/cancel — Cancel current action
+<b>📌 Forum/topic groups:</b>
+Go into the specific <b>section/topic</b> and type /startquiz
+→ quiz runs only in that section!
 
-━━━━━━━━━━━━━━━━━━━━━
-<b>➕ Two ways to add questions:</b>
+<b>⏱ Timers:</b> 15s · 30s · 1 min · 2 min · 5 min
+<b>🔀 Shuffle</b> questions toggle per quiz set
+<b>🔴 First tap</b> counts — no changing answers
+<b>🏆 Top 15</b> leaderboard at the end
 
-1️⃣ <b>Manual</b>
-   • Optionally attach a photo (shown before poll)
-   • Type question text
-   • Type 2–4 options (one per line)
-   • Pick the correct answer
-   • Optional explanation (shown after poll closes)
-
-2️⃣ <b>Forward a Telegram Quiz Poll</b>
-   • Forward any existing quiz-type poll to the bot
-   • Bot auto-reads question, options &amp; correct answer
-   • You can optionally add an extra explanation
-
-━━━━━━━━━━━━━━━━━━━━━
-<b>📚 Multiple Quiz Sets:</b>
-You can create as many quiz sets as you want.
-When you type /startquiz in a group, the bot shows
-all your sets as buttons — tap one to start it.
-
-<b>⏱ Timer:</b> 10–120s per question, set when creating
-<b>🔴 First tap</b> on poll option counts — no changes
-<b>🏆 Top 15</b> leaderboard shown at end of every quiz"""
+/cancel — Cancel current action"""
 
 
 # ══════════════════════════════════════════════════════════════
-#  /start  and menu callbacks
+#  /start
 # ══════════════════════════════════════════════════════════════
 @router.message(CommandStart())
 async def cmd_start(msg: Message):
@@ -618,10 +593,8 @@ async def cmd_start(msg: Message):
     await msg.reply(
         f"👋 Hello <b>{msg.from_user.first_name}</b>!\n\n"
         "I run interactive quiz polls in Telegram groups.\n\n"
-        "✅ Create <b>multiple quiz sets</b>\n"
-        "✅ Add questions manually or by forwarding a poll\n"
-        "✅ Attach photos to questions\n"
-        "✅ Pick which set to run each time\n"
+        "✅ Create multiple quiz sets\n"
+        "✅ Start in any group <b>section/topic</b>\n"
         "✅ Top-15 leaderboard after every quiz",
         reply_markup=kb
     )
@@ -635,8 +608,7 @@ async def m_new(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "m:list")
 async def m_list(cb: CallbackQuery):
-    await cb.answer()
-    await _myquizzes(cb.message, cb.from_user.id)
+    await cb.answer(); await _myquizzes(cb.message, cb.from_user.id)
 
 @router.callback_query(F.data == "m:addq")
 async def m_addq_cb(cb: CallbackQuery, state: FSMContext):
@@ -647,8 +619,7 @@ async def m_addq_cb(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "m:help")
 async def m_help(cb: CallbackQuery):
-    await cb.answer()
-    await cb.message.reply(HELP)
+    await cb.answer(); await cb.message.reply(HELP)
 
 @router.message(Command("help"))
 async def cmd_help(msg: Message): await msg.reply(HELP)
@@ -663,17 +634,158 @@ async def cmd_cancel(msg: Message, state: FSMContext):
 
 
 # ══════════════════════════════════════════════════════════════
-#  CREATE QUIZ  →  title → description → timer
+#  QUIZ CARD BUTTONS
+# ══════════════════════════════════════════════════════════════
+@router.callback_query(F.data.startswith("card:start:"))
+async def card_start(cb: CallbackQuery):
+    """▶️ Start this quiz — runs in DM (for solo testing)."""
+    await cb.answer()
+    qid  = int(cb.data.split(":")[2])
+    quiz = await db.get_quiz(qid)
+    if not quiz or quiz["owner_id"] != cb.from_user.id:
+        await cb.message.reply("❌ Not found."); return
+    cnt = await db.count_questions(qid)
+    if cnt == 0:
+        await cb.message.reply("❌ No questions yet. Add some with /addq"); return
+    qs   = await db.get_questions(qid)
+    qids = [q["id"] for q in qs]
+    if quiz.get("shuffle"): random.shuffle(qids)
+    timer = quiz.get("timer", DEFAULT_TIMER)
+    await cb.message.reply(
+        f"🚀 <b>Starting quiz here (solo mode)!</b>\n"
+        f"📋 <b>{quiz['title']}</b>  │  ❓ {cnt} Qs  │  ⏱ {timer_label(timer)}"
+    )
+    await qm.start(qid, cb.message.chat.id, None, cb.from_user.id, qids, timer)
+
+
+@router.callback_query(F.data.startswith("card:ingroup:"))
+async def card_ingroup(cb: CallbackQuery):
+    """
+    🏘 Start quiz in group button.
+
+    Since Telegram bots can't list all groups they're in,
+    we guide the user clearly:
+      - For normal groups: go there and type /startquiz
+      - For forum/topic groups: go INTO the specific section/topic and type /startquiz
+        → quiz will start ONLY in that section
+
+    We also provide a "Add to group" link so they can add the bot if needed.
+    """
+    await cb.answer()
+    qid  = int(cb.data.split(":")[2])
+    quiz = await db.get_quiz(qid)
+    if not quiz or quiz["owner_id"] != cb.from_user.id:
+        await cb.message.reply("❌ Not found."); return
+    cnt = await db.count_questions(qid)
+    if cnt == 0:
+        await cb.message.reply("❌ No questions yet. Add some with /addq"); return
+
+    add_link = f"https://t.me/{BOT_USERNAME}?startgroup=start"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Add bot to a group", url=add_link)],
+    ])
+    await cb.message.reply(
+        f"🏘 <b>Start «{quiz['title']}» in a group</b>\n\n"
+        f"<b>Step 1:</b> Make sure I'm added to your group as admin\n\n"
+        f"<b>Step 2:</b>\n"
+        f"• <b>Normal group</b> → Go to the group, type <code>/startquiz</code>\n"
+        f"• <b>Forum/topic group</b> → Go <b>inside the specific section/topic</b> "
+        f"you want, then type <code>/startquiz</code>\n"
+        f"  ↳ The quiz will run <b>only in that section</b>!\n\n"
+        f"<b>Step 3:</b> Pick <b>«{quiz['title']}»</b> from the list that appears\n\n"
+        f"<i>💡 Tip: The bot remembers which section you ran /startquiz from "
+        f"and confines the quiz to that topic.</i>",
+        reply_markup=kb,
+        disable_web_page_preview=True
+    )
+
+
+@router.callback_query(F.data.startswith("card:stats:"))
+async def card_stats(cb: CallbackQuery):
+    await cb.answer()
+    qid  = int(cb.data.split(":")[2])
+    quiz = await db.get_quiz(qid)
+    if not quiz or quiz["owner_id"] != cb.from_user.id:
+        await cb.message.reply("❌ Not found."); return
+    cnt = await db.count_questions(qid)
+    await cb.message.reply(
+        f"📊 <b>Stats — «{quiz['title']}»</b>\n\n"
+        f"❓ Questions : <b>{cnt}</b>\n"
+        f"⏱ Timer     : <b>{timer_label(quiz.get('timer', DEFAULT_TIMER))}</b>\n"
+        f"🔀 Shuffle   : <b>{'Yes' if quiz.get('shuffle') else 'No'}</b>\n"
+        f"🆔 ID        : <b>#{qid}</b>"
+    )
+
+
+@router.callback_query(F.data.startswith("card:edit:"))
+async def card_edit(cb: CallbackQuery):
+    await cb.answer()
+    qid  = int(cb.data.split(":")[2])
+    quiz = await db.get_quiz(qid)
+    if not quiz or quiz["owner_id"] != cb.from_user.id:
+        await cb.message.reply("❌ Not found."); return
+    shuf_label = "🔀 Turn Shuffle OFF" if quiz.get("shuffle") else "↕️ Turn Shuffle ON"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏱ Change Timer",  callback_data=f"edit:timer:{qid}")],
+        [InlineKeyboardButton(text=shuf_label,         callback_data=f"edit:shuffle:{qid}")],
+        [InlineKeyboardButton(text="➕ Add Questions",  callback_data=f"addq:{qid}")],
+    ])
+    await cb.message.reply(f"✏️ <b>Edit «{quiz['title']}»</b>\n\nWhat do you want to change?", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("edit:timer:"))
+async def edit_timer(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    qid = int(cb.data.split(":")[2])
+    await state.set_state(EditQ.new_timer)
+    await state.update_data(edit_quiz_id=qid)
+    await cb.message.reply("⏱ <b>Pick new timer:</b>", reply_markup=_timer_keyboard("edittimer"))
+
+@router.callback_query(F.data.startswith("edittimer:"), EditQ.new_timer)
+async def edit_timer_pick(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    t = int(cb.data.split(":")[1])
+    data = await state.get_data(); qid = data.get("edit_quiz_id")
+    await state.clear()
+    if not qid: await cb.message.reply("❌ Session expired."); return
+    await db.update_quiz_timer(qid, t)
+    quiz = await db.get_quiz(qid); cnt = await db.count_questions(qid)
+    await cb.message.reply(
+        f"✅ Timer updated to <b>{timer_label(t)}</b>!\n\n" + make_quiz_card_text(quiz, cnt),
+        reply_markup=make_quiz_card(quiz, cnt)
+    )
+
+@router.callback_query(F.data.startswith("edit:shuffle:"))
+async def edit_shuffle(cb: CallbackQuery):
+    await cb.answer()
+    qid = int(cb.data.split(":")[2])
+    quiz = await db.get_quiz(qid)
+    if not quiz or quiz["owner_id"] != cb.from_user.id:
+        await cb.message.reply("❌ Not found."); return
+    new_shuf = 0 if quiz.get("shuffle") else 1
+    await db.update_quiz_shuffle(qid, new_shuf)
+    quiz = await db.get_quiz(qid); cnt = await db.count_questions(qid)
+    label = "ON 🔀" if new_shuf else "OFF ↕️"
+    await cb.message.reply(
+        f"✅ Shuffle <b>{label}</b>!\n\n" + make_quiz_card_text(quiz, cnt),
+        reply_markup=make_quiz_card(quiz, cnt)
+    )
+
+@router.callback_query(F.data == "noop")
+async def noop(cb: CallbackQuery): await cb.answer()
+
+
+# ══════════════════════════════════════════════════════════════
+#  CREATE QUIZ
 # ══════════════════════════════════════════════════════════════
 async def _newquiz(msg, state, uid):
     if not dm_allowed(uid): await msg.reply("⛔ Not authorized."); return
-    await state.clear()
-    await state.set_state(CQ.title)
+    await state.clear(); await state.set_state(CQ.title)
     await msg.reply(
         "🆕 <b>Create New Quiz Set</b>\n\n"
-        "<b>Step 1/3</b> — Send the <b>title</b> for this quiz set:\n"
-        "<i>e.g. Science Quiz, GK Round 1, History Set 2…</i>\n\n"
-        "/cancel to abort."
+        "<b>Step 1/4</b> — Send the <b>title</b>:\n"
+        "<i>e.g. Science Quiz, GK Round 1…</i>\n\n/cancel to abort."
     )
 
 @router.message(Command("newquiz"))
@@ -685,148 +797,111 @@ async def cmd_newquiz(msg: Message, state: FSMContext):
 async def cq_title(msg: Message, state: FSMContext):
     if msg.text and msg.text.startswith("/"): return
     t = msg.text.strip()
-    if len(t) < 2: await msg.reply("❌ Title too short. Try again:"); return
-    await state.update_data(title=t)
-    await state.set_state(CQ.description)
-    await msg.reply(
-        f"✅ Title: <b>{t}</b>\n\n"
-        "<b>Step 2/3</b> — Send a short <b>description</b>, or /skip:"
-    )
+    if len(t) < 2: await msg.reply("❌ Title too short."); return
+    await state.update_data(title=t); await state.set_state(CQ.description)
+    await msg.reply(f"✅ Title: <b>{t}</b>\n\n<b>Step 2/4</b> — Send a description, or /skip:")
 
 @router.message(Command("skip"), CQ.description)
 async def cq_skip_desc(msg: Message, state: FSMContext):
-    await state.update_data(description=None)
-    await _ask_timer(msg, state)
+    await state.update_data(description=None); await _ask_timer(msg, state)
 
 @router.message(CQ.description)
 async def cq_desc(msg: Message, state: FSMContext):
     if msg.text and msg.text.startswith("/"): return
-    await state.update_data(description=msg.text.strip())
-    await _ask_timer(msg, state)
+    await state.update_data(description=msg.text.strip()); await _ask_timer(msg, state)
 
 async def _ask_timer(msg, state):
     await state.set_state(CQ.timer)
+    await msg.reply("<b>Step 3/4</b> — Choose <b>timer per question</b>:", reply_markup=_timer_keyboard("cqtimer"))
+
+@router.callback_query(F.data.startswith("cqtimer:"), CQ.timer)
+async def cq_timer_btn(cb: CallbackQuery, state: FSMContext):
+    await cb.answer(); t = int(cb.data.split(":")[1])
+    await state.update_data(timer=t); await state.set_state(CQ.shuffle)
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="⚡10s",  callback_data="timer:10"),
-            InlineKeyboardButton(text="15s",    callback_data="timer:15"),
-            InlineKeyboardButton(text="20s",    callback_data="timer:20"),
-            InlineKeyboardButton(text="30s",    callback_data="timer:30"),
-        ],
-        [
-            InlineKeyboardButton(text="45s",    callback_data="timer:45"),
-            InlineKeyboardButton(text="60s",    callback_data="timer:60"),
-            InlineKeyboardButton(text="90s",    callback_data="timer:90"),
-            InlineKeyboardButton(text="🐢120s", callback_data="timer:120"),
-        ],
+        [InlineKeyboardButton(text="🔀 Yes, shuffle",  callback_data="cqshuf:1")],
+        [InlineKeyboardButton(text="↕️ No shuffle",    callback_data="cqshuf:0")],
     ])
-    await msg.reply(
-        "<b>Step 3/3</b> — Choose the <b>timer per question</b>:\n\n"
-        f"Range: <b>{MIN_TIMER}–{MAX_TIMER} seconds</b>\n"
-        "Or type a custom value, e.g. <code>25</code>:",
+    await cb.message.reply(
+        f"✅ Timer: <b>{timer_label(t)}</b>\n\n<b>Step 4/4</b> — Shuffle questions &amp; options?",
         reply_markup=kb
     )
 
-@router.callback_query(F.data.startswith("timer:"), CQ.timer)
-async def cq_timer_btn(cb: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data.startswith("cqshuf:"), CQ.shuffle)
+async def cq_shuffle_btn(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
-    await _finish_create_quiz(cb.message, state, cb.from_user.id, int(cb.data.split(":")[1]))
+    await state.update_data(shuffle=int(cb.data.split(":")[1]))
+    await _finish_create_quiz(cb.message, state, cb.from_user.id)
 
-@router.message(CQ.timer)
-async def cq_timer_text(msg: Message, state: FSMContext):
-    if msg.text and msg.text.startswith("/"): return
-    try:
-        t = int(msg.text.strip())
-    except ValueError:
-        await msg.reply(f"❌ Enter a number between {MIN_TIMER}–{MAX_TIMER}.")
-        return
-    if not (MIN_TIMER <= t <= MAX_TIMER):
-        await msg.reply(f"❌ Must be {MIN_TIMER}–{MAX_TIMER} seconds.")
-        return
-    await _finish_create_quiz(msg, state, msg.from_user.id, t)
-
-async def _finish_create_quiz(msg, state, uid, timer):
-    data = await state.get_data()
-    await state.clear()
-    qid = await db.create_quiz(uid, data["title"], data.get("description"), timer)
+async def _finish_create_quiz(msg, state, uid):
+    data = await state.get_data(); await state.clear()
+    qid  = await db.create_quiz(uid, data["title"], data.get("description"),
+                                data.get("timer", DEFAULT_TIMER), data.get("shuffle", 0))
+    quiz = await db.get_quiz(qid); cnt = 0
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Add Questions Now", callback_data=f"addq:{qid}")],
         [InlineKeyboardButton(text="📋 My Quiz Sets",       callback_data="m:list")],
     ])
-    await msg.reply(
-        f"🎉 <b>Quiz Set Created!</b>\n\n"
-        f"🆔 ID     : <b>#{qid}</b>\n"
-        f"📋 Title  : <b>{data['title']}</b>\n"
-        f"⏱ Timer  : <b>{timer}s</b> per question\n\n"
-        "Now add questions:",
-        reply_markup=kb
-    )
+    await msg.reply(make_quiz_card_text(quiz, cnt) + "\n\n<i>Add questions to get started!</i>", reply_markup=kb)
 
 
 # ══════════════════════════════════════════════════════════════
-#  LIST / DELETE QUIZ SETS
+#  LIST / DELETE
 # ══════════════════════════════════════════════════════════════
 async def _myquizzes(msg, uid):
     qs = await db.get_user_quizzes(uid)
     if not qs:
-        await msg.reply("📭 No quiz sets yet.\nCreate one with /newquiz")
-        return
+        await msg.reply("📭 No quiz sets yet.\nCreate one with /newquiz"); return
     lines = [f"📚 <b>Your Quiz Sets ({len(qs)} total):</b>\n"]
     for q in qs:
         cnt = await db.count_questions(q["id"])
         lines.append(
-            f"<b>#{q['id']}</b>  {q['title']}  ⏱{q.get('timer', DEFAULT_TIMER)}s\n"
-            f"   📝 {cnt} question(s)"
-            + (f"  │  <i>{q['description']}</i>" if q.get("description") else "")
+            f"<b>#{q['id']}</b>  {q['title']}  ⏱ {timer_label(q.get('timer', DEFAULT_TIMER))}\n"
+            f"   📝 {cnt} question(s)" + (f"  │  <i>{q['description']}</i>" if q.get("description") else "")
         )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Add Questions", callback_data="m:addq")],
-        [InlineKeyboardButton(text="🆕 New Quiz Set",  callback_data="m:new")],
-    ])
-    await msg.reply("\n\n".join(lines), reply_markup=kb)
+    rows = [[InlineKeyboardButton(text=f"📋 #{q['id']} {q['title']}", callback_data=f"showcard:{q['id']}")] for q in qs]
+    rows.append([InlineKeyboardButton(text="🆕 New Quiz Set", callback_data="m:new")])
+    await msg.reply("\n\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 @router.message(Command("myquizzes"))
-async def cmd_myquizzes(msg: Message):
-    await _myquizzes(msg, msg.from_user.id)
+async def cmd_myquizzes(msg: Message): await _myquizzes(msg, msg.from_user.id)
 
 @router.message(Command("deletequiz"))
 async def cmd_delquiz(msg: Message):
     if msg.chat.type != "private": await msg.reply("📩 Use in DM."); return
     parts = msg.text.split()
     if len(parts) < 2 or not parts[1].isdigit():
-        await msg.reply("Usage: /deletequiz <id>\nGet IDs with /myquizzes")
-        return
+        await msg.reply("Usage: /deletequiz <id>\nGet IDs with /myquizzes"); return
     ok = await db.delete_quiz(int(parts[1]), msg.from_user.id)
-    await msg.reply(
-        f"🗑 Quiz set #{parts[1]} deleted." if ok
-        else f"❌ Quiz set #{parts[1]} not found or not yours."
-    )
+    await msg.reply(f"🗑 Quiz #{parts[1]} deleted." if ok else f"❌ Quiz #{parts[1]} not found or not yours.")
+
+@router.callback_query(F.data.startswith("showcard:"))
+async def cb_showcard(cb: CallbackQuery):
+    await cb.answer()
+    qid  = int(cb.data.split(":")[1])
+    quiz = await db.get_quiz(qid)
+    if not quiz or quiz["owner_id"] != cb.from_user.id:
+        await cb.message.reply("❌ Not found."); return
+    cnt = await db.count_questions(qid)
+    await cb.message.reply(make_quiz_card_text(quiz, cnt), reply_markup=make_quiz_card(quiz, cnt))
 
 
 # ══════════════════════════════════════════════════════════════
-#  ADD QUESTIONS — pick quiz set
+#  ADD QUESTIONS
 # ══════════════════════════════════════════════════════════════
 async def _start_addq(msg, state, uid):
     if not dm_allowed(uid): await msg.reply("⛔ Not authorized."); return
     qs = await db.get_user_quizzes(uid)
-    if not qs:
-        await msg.reply("❌ No quiz sets yet. Create one with /newquiz")
-        return
+    if not qs: await msg.reply("❌ No quiz sets yet. Create one with /newquiz"); return
     if len(qs) == 1:
-        await _ask_method(msg, state, qs[0]["id"], qs[0]["title"])
-        return
-    # Multiple quiz sets — show inline picker
+        await _ask_method(msg, state, qs[0]["id"], qs[0]["title"]); return
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
-            text=f"📋 #{q['id']}  {q['title']}  ⏱{q.get('timer', DEFAULT_TIMER)}s",
+            text=f"📋 #{q['id']}  {q['title']}  ⏱ {timer_label(q.get('timer', DEFAULT_TIMER))}",
             callback_data=f"addq:{q['id']}"
-        )]
-        for q in qs
+        )] for q in qs
     ])
-    await msg.reply(
-        "📚 <b>Which quiz set do you want to add questions to?</b>",
-        reply_markup=kb
-    )
+    await msg.reply("📚 <b>Which quiz set?</b>", reply_markup=kb)
 
 @router.message(Command("addq"))
 async def cmd_addq(msg: Message, state: FSMContext):
@@ -836,142 +911,82 @@ async def cmd_addq(msg: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("addq:"))
 async def cb_addq(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
-    qid = int(cb.data.split(":")[1])
-    q = await db.get_quiz(qid)
-    if not q: await cb.message.reply("❌ Quiz set not found."); return
-    if q["owner_id"] != cb.from_user.id:
-        await cb.message.reply("⛔ Not your quiz."); return
+    qid = int(cb.data.split(":")[1]); q = await db.get_quiz(qid)
+    if not q: await cb.message.reply("❌ Not found."); return
+    if q["owner_id"] != cb.from_user.id: await cb.message.reply("⛔ Not yours."); return
     await _ask_method(cb.message, state, qid, q["title"])
 
-
-# ══════════════════════════════════════════════════════════════
-#  ADD QUESTIONS — pick method
-# ══════════════════════════════════════════════════════════════
 async def _ask_method(msg, state, quiz_id, quiz_title):
     await state.set_state(AQ.method)
     await state.update_data(quiz_id=quiz_id, quiz_title=quiz_title)
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✏️ Manual  (type question + options)", callback_data="method:manual")],
-        [InlineKeyboardButton(text="📨 Forward a Telegram Quiz Poll",       callback_data="method:forward")],
+        [InlineKeyboardButton(text="✏️ Manual",                    callback_data="method:manual")],
+        [InlineKeyboardButton(text="📨 Forward a Telegram Quiz Poll", callback_data="method:forward")],
     ])
-    await msg.reply(
-        f"➕ <b>Adding to: {quiz_title}</b>\n\n"
-        "How do you want to add the question?",
-        reply_markup=kb
-    )
+    await msg.reply(f"➕ <b>Adding to: {quiz_title}</b>\n\nHow?", reply_markup=kb)
 
-# ── Method: Forward a poll ──
 @router.callback_query(F.data == "method:forward", AQ.method)
 async def method_forward(cb: CallbackQuery, state: FSMContext):
-    await cb.answer()
-    await state.set_state(AQ.awaiting_poll)
+    await cb.answer(); await state.set_state(AQ.awaiting_poll)
     await cb.message.reply(
-        "📨 <b>Forward a Telegram Quiz Poll here.</b>\n\n"
-        "The bot will auto-read:\n"
-        "• Question text\n"
-        "• All options\n"
-        "• Correct answer\n"
-        "• Explanation (if any)\n\n"
-        "<i>Only quiz-type polls work (not regular polls).</i>\n\n"
-        "/cancel to abort."
+        "📨 <b>Forward a Telegram Quiz Poll here.</b>\n"
+        "Bot will auto-read everything.\n\n/cancel to abort."
     )
 
 @router.message(AQ.awaiting_poll)
 async def recv_forwarded_poll(msg: Message, state: FSMContext):
     if msg.text and msg.text.startswith("/"): return
-
     poll = msg.poll
     if not poll:
-        await msg.reply(
-            "❌ No poll found in this message.\n"
-            "Please <b>forward</b> a Telegram quiz poll.\n/cancel to abort."
-        )
-        return
+        await msg.reply("❌ No poll found. Forward a Telegram quiz poll.\n/cancel to abort."); return
     if poll.type != "quiz":
-        await msg.reply(
-            "❌ This is a regular poll, not a quiz poll.\n"
-            "Only quiz-type polls (with a correct answer marked) work.\n/cancel to abort."
-        )
-        return
-
-    data       = await state.get_data()
-    options    = [o.text for o in poll.options]
-    answer_idx = poll.correct_option_id
-    explanation = poll.explanation or None
-
-    qid = await db.add_question(
-        data["quiz_id"], poll.question, options, answer_idx, explanation, photo_id=None
-    )
-    cnt = await db.count_questions(data["quiz_id"])
-    await state.clear()
-
+        await msg.reply("❌ Regular poll — need a quiz-type poll.\n/cancel to abort."); return
+    data = await state.get_data()
+    options = [o.text for o in poll.options]
+    qid = await db.add_question(data["quiz_id"], poll.question, options,
+                                poll.correct_option_id, poll.explanation or None)
+    cnt = await db.count_questions(data["quiz_id"]); await state.clear()
     opts_text = "\n".join(
-        f"{'✅' if i == answer_idx else '▪️'} {chr(65+i)}. {o}"
+        f"{'✅' if i == poll.correct_option_id else '▪️'} {chr(65+i)}. {o}"
         for i, o in enumerate(options)
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📨 Forward Another Poll",  callback_data=f"addq:{data['quiz_id']}")],
-        [InlineKeyboardButton(text="✏️ Add Manual Question",   callback_data=f"addq:{data['quiz_id']}")],
-        [InlineKeyboardButton(text="✅ Done",                   callback_data="done")],
+        [InlineKeyboardButton(text="📨 Forward Another", callback_data=f"addq:{data['quiz_id']}")],
+        [InlineKeyboardButton(text="✅ Done",             callback_data=f"showcard:{data['quiz_id']}")],
     ])
     await msg.reply(
-        f"🎉 <b>Question #{qid} imported from poll!</b>\n\n"
-        f"❓ {poll.question}\n\n{opts_text}\n\n"
-        f"{'📖 ' + explanation if explanation else ''}\n\n"
-        f"📊 Quiz set now has <b>{cnt}</b> question(s).",
-        reply_markup=kb
+        f"🎉 <b>Imported #{qid}!</b>\n\n❓ {poll.question}\n\n{opts_text}\n\n"
+        f"📊 Quiz now has <b>{cnt}</b> question(s).", reply_markup=kb
     )
 
-# ── Method: Manual ──
 @router.callback_query(F.data == "method:manual", AQ.method)
 async def method_manual(cb: CallbackQuery, state: FSMContext):
-    await cb.answer()
-    await state.set_state(AQ.photo)
-    await cb.message.reply(
-        "🖼 <b>Step 1/5 — Photo (optional)</b>\n\n"
-        "Send a <b>photo</b> for this question, or /skip for text-only.\n\n"
-        "<i>The photo is shown to participants before the poll appears.</i>"
-    )
+    await cb.answer(); await state.set_state(AQ.photo)
+    await cb.message.reply("🖼 <b>Step 1/5 — Photo (optional)</b>\n\nSend a photo or /skip:")
 
 @router.message(Command("skip"), AQ.photo)
 async def aq_skip_photo(msg: Message, state: FSMContext):
-    await state.update_data(photo_id=None)
-    await state.set_state(AQ.question)
-    await msg.reply(
-        "✅ No photo.\n\n"
-        "📝 <b>Step 2/5 — Send the question text:</b>\n"
-        "<i>Max 300 characters.</i>"
-    )
+    await state.update_data(photo_id=None); await state.set_state(AQ.question)
+    await msg.reply("✅ No photo.\n\n📝 <b>Step 2/5 — Question text:</b>")
 
 @router.message(AQ.photo, F.photo)
 async def aq_photo(msg: Message, state: FSMContext):
-    photo_id = msg.photo[-1].file_id   # largest resolution
-    await state.update_data(photo_id=photo_id)
-    await state.set_state(AQ.question)
-    await msg.reply(
-        "✅ Photo saved!\n\n"
-        "📝 <b>Step 2/5 — Send the question text:</b>\n"
-        "<i>Max 300 characters.</i>"
-    )
+    await state.update_data(photo_id=msg.photo[-1].file_id); await state.set_state(AQ.question)
+    await msg.reply("✅ Photo saved!\n\n📝 <b>Step 2/5 — Question text:</b>")
 
 @router.message(AQ.photo)
-async def aq_photo_wrong(msg: Message, state: FSMContext):
+async def aq_photo_wrong(msg: Message):
     if msg.text and msg.text.startswith("/"): return
-    await msg.reply("❌ Please send a <b>photo</b>, or /skip to continue without one.")
+    await msg.reply("❌ Send a photo or /skip.")
 
 @router.message(AQ.question)
 async def aq_q(msg: Message, state: FSMContext):
     if msg.text and msg.text.startswith("/"): return
     t = msg.text.strip()
-    if len(t) < 3: await msg.reply("❌ Too short. Try again:"); return
-    if len(t) > 300: await msg.reply("❌ Max 300 characters (Telegram poll limit)."); return
-    await state.update_data(question=t)
-    await state.set_state(AQ.options)
-    await msg.reply(
-        "✅ Question saved!\n\n"
-        "📝 <b>Step 3/5 — Send answer options</b>, one per line (2–4):\n\n"
-        "<i>Example:\nParis\nLondon\nBerlin\nMadrid</i>"
-    )
+    if len(t) < 3: await msg.reply("❌ Too short."); return
+    if len(t) > 300: await msg.reply("❌ Max 300 chars."); return
+    await state.update_data(question=t); await state.set_state(AQ.options)
+    await msg.reply("✅ Saved!\n\n📝 <b>Step 3/5 — Options</b>, one per line (2–4):\n\n<i>Paris\nLondon\nBerlin</i>")
 
 @router.message(AQ.options)
 async def aq_opts(msg: Message, state: FSMContext):
@@ -980,16 +995,13 @@ async def aq_opts(msg: Message, state: FSMContext):
     if len(opts) < 2: await msg.reply("❌ Need at least 2 options."); return
     opts = opts[:4]
     for o in opts:
-        if len(o) > 100:
-            await msg.reply(f"❌ Option too long (max 100 chars):\n{o[:60]}...")
-            return
-    await state.update_data(options=opts)
-    await state.set_state(AQ.answer)
+        if len(o) > 100: await msg.reply(f"❌ Option too long:\n{o[:60]}..."); return
+    await state.update_data(options=opts); await state.set_state(AQ.answer)
     kb = ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=f"{chr(65+i)}. {o}")] for i, o in enumerate(opts)],
         resize_keyboard=True, one_time_keyboard=True
     )
-    await msg.reply("✅ Options saved!\n\n🎯 <b>Step 4/5 — Pick the correct answer:</b>", reply_markup=kb)
+    await msg.reply("✅ Options saved!\n\n🎯 <b>Step 4/5 — Correct answer:</b>", reply_markup=kb)
 
 @router.message(AQ.answer)
 async def aq_ans(msg: Message, state: FSMContext):
@@ -997,26 +1009,22 @@ async def aq_ans(msg: Message, state: FSMContext):
     data = await state.get_data(); opts = data["options"]
     t = msg.text.strip().upper(); ai = None
     for i, o in enumerate(opts):
-        l = chr(65 + i)
-        if t == l or t.startswith(f"{l}.") or t == f"{l}. {o}".upper():
-            ai = i; break
+        l = chr(65+i)
+        if t == l or t.startswith(f"{l}.") or t == f"{l}. {o}".upper(): ai = i; break
     if ai is None and msg.text.strip().isdigit():
         idx = int(msg.text.strip()) - 1
         if 0 <= idx < len(opts): ai = idx
     if ai is None:
-        await msg.reply(f"❌ Invalid. Choose A–{chr(64+len(opts))}.", reply_markup=ReplyKeyboardRemove())
-        return
-    await state.update_data(answer_idx=ai)
-    await state.set_state(AQ.explanation)
+        await msg.reply(f"❌ Invalid. Choose A–{chr(64+len(opts))}.", reply_markup=ReplyKeyboardRemove()); return
+    await state.update_data(answer_idx=ai); await state.set_state(AQ.explanation)
     await msg.reply(
-        f"✅ Correct answer: <b>{chr(65+ai)}. {opts[ai]}</b>\n\n"
-        "📖 <b>Step 5/5 — Send an explanation</b> (shown after poll closes), or /skip:",
+        f"✅ Correct: <b>{chr(65+ai)}. {opts[ai]}</b>\n\n"
+        "📖 <b>Step 5/5 — Explanation</b> (shown after poll), or /skip:",
         reply_markup=ReplyKeyboardRemove()
     )
 
 @router.message(Command("skip"), AQ.explanation)
-async def aq_skip_expl(msg: Message, state: FSMContext):
-    await _save_q(msg, state, None)
+async def aq_skip_expl(msg: Message, state: FSMContext): await _save_q(msg, state, None)
 
 @router.message(AQ.explanation)
 async def aq_expl(msg: Message, state: FSMContext):
@@ -1024,30 +1032,27 @@ async def aq_expl(msg: Message, state: FSMContext):
     await _save_q(msg, state, msg.text.strip()[:200])
 
 async def _save_q(msg, state, expl):
-    data = await state.get_data()
-    await state.clear()
+    data = await state.get_data(); await state.clear()
     photo_id = data.get("photo_id")
     try:
-        qid = await db.add_question(
-            data["quiz_id"], data["question"], data["options"],
-            data["answer_idx"], expl, photo_id
-        )
-        cnt = await db.count_questions(data["quiz_id"])
+        qid = await db.add_question(data["quiz_id"], data["question"], data["options"],
+                                    data["answer_idx"], expl, photo_id)
+        cnt  = await db.count_questions(data["quiz_id"])
+        quiz = await db.get_quiz(data["quiz_id"])
         opts_text = "\n".join(
             f"{'✅' if i == data['answer_idx'] else '▪️'} {chr(65+i)}. {o}"
             for i, o in enumerate(data["options"])
         )
-        photo_note = "🖼 Has photo attached\n" if photo_id else ""
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="➕ Add Another Question", callback_data=f"addq:{data['quiz_id']}")],
-            [InlineKeyboardButton(text="✅ Done",                  callback_data="done")],
+            [InlineKeyboardButton(text="➕ Add Another",            callback_data=f"addq:{data['quiz_id']}")],
+            [InlineKeyboardButton(text="✅ Done — Show Quiz Card",  callback_data=f"showcard:{data['quiz_id']}")],
         ])
         await msg.reply(
             f"🎉 <b>Question #{qid} Saved!</b>\n\n"
-            f"{photo_note}"
+            f"{'🖼 Has photo\n' if photo_id else ''}"
             f"❓ {data['question']}\n\n{opts_text}\n\n"
             f"{'📖 ' + expl if expl else ''}\n\n"
-            f"📊 Quiz set now has <b>{cnt}</b> question(s).",
+            f"📊 Quiz now has <b>{cnt}</b> question(s).",
             reply_markup=kb
         )
     except Exception as e:
@@ -1056,32 +1061,45 @@ async def _save_q(msg, state, expl):
 @router.callback_query(F.data == "done")
 async def cb_done(cb: CallbackQuery):
     await cb.answer("✅ Done!")
-    await cb.message.reply(
-        "✅ <b>All done!</b>\n\n"
-        "Run your quiz in any group with /startquiz\n"
-        "View all quiz sets with /myquizzes"
-    )
+    await cb.message.reply("✅ Done!\n\nRun your quiz in any group with /startquiz")
 
 
 # ══════════════════════════════════════════════════════════════
 #  START QUIZ IN GROUP
+#
+#  KEY BEHAVIOR FOR FORUM/TOPIC GROUPS:
+#  ─────────────────────────────────────
+#  The admin goes INTO the specific section/topic they want
+#  and types /startquiz there.
+#
+#  thread_id(msg) will return the topic ID if the command was
+#  sent inside a topic, or None if sent in the main group.
+#  The quiz is then locked to that (chat_id, thread_id) pair.
+#
+#  This is exactly how Telegram forum groups work — the bot
+#  automatically knows which section from the message context.
 # ══════════════════════════════════════════════════════════════
 @router.message(Command("startquiz"))
 async def cmd_startquiz(msg: Message, bot: Bot):
     if msg.chat.type == "private":
-        await msg.reply("❌ Use /startquiz in a group or channel."); return
+        await msg.reply(
+            "❌ Use /startquiz in a group.\n\n"
+            "📌 <b>Forum/topic groups:</b> Go into the specific <b>section/topic</b> "
+            "and run /startquiz there — the quiz will start <b>only in that section</b>!"
+        ); return
+
     if not await is_admin(bot, msg.chat.id, msg.from_user.id):
         await msg.reply("⛔ Only group admins can start a quiz."); return
 
-    tid = thread_id(msg)
+    tid = thread_id(msg)  # None = main group, int = specific topic/section
+
     if qm.is_active(msg.chat.id, tid):
-        await msg.reply("⚠️ A quiz is already running here!\nUse /stopquiz to end it first."); return
+        scope = f"this section (topic #{tid})" if tid else "this group"
+        await msg.reply(f"⚠️ A quiz is already running in {scope}!\nUse /stopquiz to end it first."); return
 
     qs    = await db.get_user_quizzes(msg.from_user.id)
-    valid = []
-    for q in qs:
-        cnt = await db.count_questions(q["id"])
-        if cnt > 0: valid.append((q, cnt))
+    valid = [(q, await db.count_questions(q["id"])) for q in qs]
+    valid = [(q, c) for q, c in valid if c > 0]
 
     if not valid:
         await msg.reply(
@@ -1091,69 +1109,59 @@ async def cmd_startquiz(msg: Message, bot: Bot):
             "2. /addq — add questions"
         ); return
 
+    # Section label for display
+    section_label = f"topic #{tid}" if tid else "this group (main)"
+
     if len(valid) == 1:
-        await _launch(msg, valid[0][0], valid[0][1], tid); return
+        await _launch(msg, bot, valid[0][0], valid[0][1], tid); return
 
-    # ── Multiple sets — show inline picker ──
+    # Multiple sets — show picker, label shows which section it'll run in
     rows = []
-    for i, (q, c) in enumerate(valid):
-        label = f"⭐ #{q['id']}  {q['title']}  ({c} Qs │ ⏱{q.get('timer', DEFAULT_TIMER)}s)"
+    for q, c in valid:
+        label = f"⭐ #{q['id']}  {q['title']}  ({c} Qs │ ⏱ {timer_label(q.get('timer', DEFAULT_TIMER))})"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"sq:{q['id']}:{msg.from_user.id}")])
-
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await msg.reply(
-        f"📚 <b>You have {len(valid)} quiz sets available.</b>\n\n"
-        "Tap one to start it here:",
+        f"📚 <b>Pick a quiz to start in <i>{section_label}</i>:</b>",
         reply_markup=kb
     )
 
 @router.callback_query(F.data.startswith("sq:"))
 async def cb_sq(cb: CallbackQuery, bot: Bot):
-    parts = cb.data.split(":")
-    qid   = int(parts[1])
-    uid   = int(parts[2])
-
+    parts = cb.data.split(":"); qid = int(parts[1]); uid = int(parts[2])
     if cb.from_user.id != uid:
         await cb.answer("❌ Only the person who typed /startquiz can pick.", show_alert=True); return
     await cb.answer()
-
-    chat_id = cb.message.chat.id
-    tid     = thread_id_cb(cb)
-
-    if qm.is_active(chat_id, tid):
-        await cb.message.reply("⚠️ A quiz is already running here!"); return
-
+    chat_id = cb.message.chat.id; tid = thread_id_cb(cb)
+    if qm.is_active(chat_id, tid): await cb.message.reply("⚠️ Already running!"); return
     q = await db.get_quiz(qid)
-    if not q: await cb.message.reply("❌ Quiz set not found."); return
+    if not q: await cb.message.reply("❌ Not found."); return
     cnt = await db.count_questions(qid)
-    if cnt == 0: await cb.message.reply("❌ This quiz set has no questions!"); return
+    if cnt == 0: await cb.message.reply("❌ No questions!"); return
+    await _launch(cb.message, bot, q, cnt, tid)
 
-    await _launch(cb.message, q, cnt, tid)
-
-async def _launch(msg, quiz, cnt, tid):
-    qs    = await db.get_questions(quiz["id"])
-    qids  = [q["id"] for q in qs]
-    timer = quiz.get("timer", DEFAULT_TIMER)
-    loc   = f"topic #{tid}" if tid else "this group"
-    photo_count = sum(1 for q in qs if q.get("photo_id"))
-    photo_note  = f"\n🖼 Photo questions : <b>{photo_count}</b>" if photo_count else ""
-
+async def _launch(msg, bot, quiz, cnt, tid):
+    qs   = await db.get_questions(quiz["id"])
+    qids = [q["id"] for q in qs]
+    if quiz.get("shuffle"): random.shuffle(qids)
+    timer   = quiz.get("timer", DEFAULT_TIMER)
+    section = f"section: topic #{tid}" if tid else "main group"
     skw = dict(
         chat_id=msg.chat.id,
         text=(
             f"🚀 <b>QUIZ STARTING!</b>\n\n"
             f"📋 <b>{quiz['title']}</b>\n"
             + (f"📝 {quiz['description']}\n" if quiz.get("description") else "") +
-            f"\n❓ Questions  : <b>{cnt}</b>{photo_note}\n"
-            f"⏱ Timer      : <b>{timer}s</b> per question\n"
-            f"📍 Scope      : <b>{loc}</b>\n"
+            f"\n❓ Questions : <b>{cnt}</b>\n"
+            f"⏱ Timer     : <b>{timer_label(timer)}</b> per question\n"
+            f"📍 Section   : <b>{section}</b>\n"
+            f"🔀 Shuffle   : <b>{'Yes' if quiz.get('shuffle') else 'No'}</b>\n"
             f"🔴 First tap counts — no changing answers!\n"
-            f"🏆 Top 15 shown at the end\n\n"
-            "Get ready… 🎯"
+            f"🏆 Top 15 shown at the end\n\nGet ready… 🎯"
         )
     )
     if tid: skw["message_thread_id"] = tid
-    await msg.bot.send_message(**skw)
+    await bot.send_message(**skw)
     await qm.start(quiz["id"], msg.chat.id, tid, msg.from_user.id, qids, timer)
 
 
@@ -1164,10 +1172,12 @@ async def _launch(msg, quiz, cnt, tid):
 async def cmd_stopquiz(msg: Message, bot: Bot):
     if msg.chat.type == "private": await msg.reply("❌ Use in a group."); return
     if not await is_admin(bot, msg.chat.id, msg.from_user.id):
-        await msg.reply("⛔ Only group admins can stop a quiz."); return
+        await msg.reply("⛔ Only admins can stop a quiz."); return
     tid = thread_id(msg)
     ok  = await qm.stop(msg.chat.id, tid)
-    await msg.reply("🛑 Quiz stopped. Results shown above." if ok else "ℹ️ No active quiz here.")
+    section = f"section #{tid}" if tid else "this group"
+    await msg.reply(f"🛑 Quiz stopped in {section}. Results shown above." if ok
+                    else f"ℹ️ No active quiz in {section}.")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1175,31 +1185,29 @@ async def cmd_stopquiz(msg: Message, bot: Bot):
 # ══════════════════════════════════════════════════════════════
 @router.poll_answer()
 async def on_poll_answer(pa: PollAnswer):
-    try:
-        await qm.handle_poll_answer(pa)
-    except Exception as e:
-        logger.error(f"Poll answer err: {e}")
+    try: await qm.handle_poll_answer(pa)
+    except Exception as e: logger.error(f"Poll answer err: {e}")
 
 
 # ══════════════════════════════════════════════════════════════
 #  MAIN
 # ══════════════════════════════════════════════════════════════
 async def main():
-    global qm, db
+    global qm, db, BOT_USERNAME
     logger.info("Starting Quiz Bot…")
     db  = DB(); await db.init()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    me  = await bot.get_me(); BOT_USERNAME = me.username or ""
+    logger.info(f"Bot: @{BOT_USERNAME}")
     qm  = QuizManager(bot, db)
     dp  = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
     logger.info("Bot is polling…")
     try:
-        await dp.start_polling(bot, allowed_updates=["message", "callback_query", "poll_answer"])
+        await dp.start_polling(bot, allowed_updates=["message","callback_query","poll_answer"])
     finally:
-        await db.close()
-        await bot.session.close()
-        logger.info("Bot stopped.")
+        await db.close(); await bot.session.close(); logger.info("Bot stopped.")
 
 if __name__ == "__main__":
     asyncio.run(main())
