@@ -15,6 +15,13 @@ Features:
   - First-answer-wins, duplicate-tap protection
   - Per-question stats after each question closes
   - Top-15 final leaderboard with medals
+
+RAILWAY FIX:
+  - DB_PATH now always resolves to a plain SQLite file path.
+    Set DATABASE_URL=sqlite:///quiz_bot.db  (or just leave it blank).
+    For persistence on Railway, mount a volume at /data and set:
+    DATABASE_URL=sqlite:////data/quiz_bot.db
+  - Never tries to parse a Postgres URL as a file path.
 """
 
 import asyncio, json, logging, os, sys, time, random
@@ -39,11 +46,52 @@ logging.getLogger("aiogram").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN    = os.getenv("BOT_TOKEN", "")
-DATABASE_URL = os.getenv("DATABASE_URL", "quiz_bot.db")
 DELAY        = float(os.getenv("BETWEEN_DELAY", "3"))
 SUPER_ADMINS = [int(x) for x in os.getenv("SUPER_ADMINS", "").split(",") if x.strip().isdigit()]
-DB_PATH      = DATABASE_URL.replace("sqlite+aiosqlite:///","").replace("sqlite:///","") \
-                            .replace("sqlite+aiosqlite:////","/").replace("sqlite:////","/")
+
+# ── RAILWAY FIX: resolve DB path safely ──────────────────────────────────────
+def _resolve_db_path() -> str:
+    """
+    Always return a plain filesystem path for SQLite.
+
+    Priority:
+      1. SQLITE_PATH env var  (e.g. /data/quiz_bot.db)
+      2. DATABASE_URL if it looks like a sqlite:// URI
+      3. Default: ./quiz_bot.db
+
+    If DATABASE_URL is a Postgres/MySQL URL (Railway injects one automatically),
+    we deliberately IGNORE it and fall back to option 3 so the bot doesn't crash.
+    """
+    # Explicit override — safest option for Railway
+    explicit = os.getenv("SQLITE_PATH", "").strip()
+    if explicit:
+        return explicit
+
+    db_url = os.getenv("DATABASE_URL", "").strip()
+
+    if db_url.startswith("sqlite:////"):          # absolute path
+        return db_url[len("sqlite:////") - 1:]    # keep leading /
+    if db_url.startswith("sqlite+aiosqlite:////"):
+        return db_url[len("sqlite+aiosqlite:////") - 1:]
+    if db_url.startswith("sqlite:///"):           # relative path
+        return db_url[len("sqlite:///"):]
+    if db_url.startswith("sqlite+aiosqlite:///"):
+        return db_url[len("sqlite+aiosqlite:///"):]
+
+    # DATABASE_URL is Postgres or something else — ignore it, use local file
+    if db_url and not db_url.startswith("sqlite"):
+        logger.warning(
+            "DATABASE_URL looks like a non-SQLite URL (%s…). "
+            "Ignoring it and using ./quiz_bot.db instead. "
+            "Set SQLITE_PATH=/data/quiz_bot.db for a persistent volume on Railway.",
+            db_url[:30]
+        )
+
+    return "quiz_bot.db"
+
+DB_PATH = _resolve_db_path()
+logger.info(f"SQLite path: {DB_PATH}")
+# ─────────────────────────────────────────────────────────────────────────────
 
 # ── Timer options (displayed label, seconds) ──
 TIMER_OPTIONS = [
@@ -133,8 +181,16 @@ class DB:
     def __init__(self): self.c = None
 
     async def init(self):
-        d = os.path.dirname(DB_PATH)
-        if d and not os.path.exists(d): os.makedirs(d, exist_ok=True)
+        # ── RAILWAY FIX: only makedirs when there's actually a directory component ──
+        d = os.path.dirname(os.path.abspath(DB_PATH))
+        if d and not os.path.exists(d):
+            try:
+                os.makedirs(d, exist_ok=True)
+                logger.info(f"Created DB directory: {d}")
+            except OSError as e:
+                logger.error(f"Cannot create DB directory {d}: {e}")
+                raise
+
         self.c = await aiosqlite.connect(DB_PATH)
         self.c.row_factory = aiosqlite.Row
         await self.c.execute("PRAGMA journal_mode=WAL")
@@ -638,7 +694,6 @@ async def cmd_cancel(msg: Message, state: FSMContext):
 # ══════════════════════════════════════════════════════════════
 @router.callback_query(F.data.startswith("card:start:"))
 async def card_start(cb: CallbackQuery):
-    """▶️ Start this quiz — runs in DM (for solo testing)."""
     await cb.answer()
     qid  = int(cb.data.split(":")[2])
     quiz = await db.get_quiz(qid)
@@ -660,17 +715,6 @@ async def card_start(cb: CallbackQuery):
 
 @router.callback_query(F.data.startswith("card:ingroup:"))
 async def card_ingroup(cb: CallbackQuery):
-    """
-    🏘 Start quiz in group button.
-
-    Since Telegram bots can't list all groups they're in,
-    we guide the user clearly:
-      - For normal groups: go there and type /startquiz
-      - For forum/topic groups: go INTO the specific section/topic and type /startquiz
-        → quiz will start ONLY in that section
-
-    We also provide a "Add to group" link so they can add the bot if needed.
-    """
     await cb.answer()
     qid  = int(cb.data.split(":")[2])
     quiz = await db.get_quiz(qid)
@@ -1066,18 +1110,6 @@ async def cb_done(cb: CallbackQuery):
 
 # ══════════════════════════════════════════════════════════════
 #  START QUIZ IN GROUP
-#
-#  KEY BEHAVIOR FOR FORUM/TOPIC GROUPS:
-#  ─────────────────────────────────────
-#  The admin goes INTO the specific section/topic they want
-#  and types /startquiz there.
-#
-#  thread_id(msg) will return the topic ID if the command was
-#  sent inside a topic, or None if sent in the main group.
-#  The quiz is then locked to that (chat_id, thread_id) pair.
-#
-#  This is exactly how Telegram forum groups work — the bot
-#  automatically knows which section from the message context.
 # ══════════════════════════════════════════════════════════════
 @router.message(Command("startquiz"))
 async def cmd_startquiz(msg: Message, bot: Bot):
@@ -1091,7 +1123,7 @@ async def cmd_startquiz(msg: Message, bot: Bot):
     if not await is_admin(bot, msg.chat.id, msg.from_user.id):
         await msg.reply("⛔ Only group admins can start a quiz."); return
 
-    tid = thread_id(msg)  # None = main group, int = specific topic/section
+    tid = thread_id(msg)
 
     if qm.is_active(msg.chat.id, tid):
         scope = f"this section (topic #{tid})" if tid else "this group"
@@ -1109,13 +1141,11 @@ async def cmd_startquiz(msg: Message, bot: Bot):
             "2. /addq — add questions"
         ); return
 
-    # Section label for display
     section_label = f"topic #{tid}" if tid else "this group (main)"
 
     if len(valid) == 1:
         await _launch(msg, bot, valid[0][0], valid[0][1], tid); return
 
-    # Multiple sets — show picker, label shows which section it'll run in
     rows = []
     for q, c in valid:
         label = f"⭐ #{q['id']}  {q['title']}  ({c} Qs │ ⏱ {timer_label(q.get('timer', DEFAULT_TIMER))})"
