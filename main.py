@@ -1091,11 +1091,13 @@ async def _save_q(msg, state, expl):
             [InlineKeyboardButton(text="➕ Add Another",            callback_data=f"addq:{data['quiz_id']}")],
             [InlineKeyboardButton(text="✅ Done — Show Quiz Card",  callback_data=f"showcard:{data['quiz_id']}")],
         ])
+        photo_line = "🖼 Has photo\n" if photo_id else ""
+        expl_line  = "📖 " + expl if expl else ""
         await msg.reply(
             f"🎉 <b>Question #{qid} Saved!</b>\n\n"
-            f"{'🖼 Has photo\n' if photo_id else ''}"
+            f"{photo_line}"
             f"❓ {data['question']}\n\n{opts_text}\n\n"
-            f"{'📖 ' + expl if expl else ''}\n\n"
+            f"{expl_line}\n\n"
             f"📊 Quiz now has <b>{cnt}</b> question(s).",
             reply_markup=kb
         )
