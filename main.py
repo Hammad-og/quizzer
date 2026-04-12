@@ -144,12 +144,10 @@ def make_quiz_card_text(quiz: dict, cnt: int) -> str:
 
 def make_quiz_card(quiz: dict, cnt: int) -> InlineKeyboardMarkup:
     qid = quiz["id"]
-    # Share link: deep-link into DM so anyone can do the quiz privately
-    share_link = f"https://t.me/{BOT_USERNAME}?start=doq_{qid}"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="▶️ Start this quiz",     callback_data=f"card:start:{qid}")],
         [InlineKeyboardButton(text="🏘 Start quiz in group",  callback_data=f"card:ingroup:{qid}")],
-        [InlineKeyboardButton(text="🔗 Share quiz",           url=share_link)],
+        [InlineKeyboardButton(text="🔗 Get share link",       callback_data=f"card:share:{qid}")],
         [InlineKeyboardButton(text="✏️ Edit quiz",            callback_data=f"card:edit:{qid}")],
         [InlineKeyboardButton(text="📊 Quiz stats",           callback_data=f"card:stats:{qid}")],
     ])
@@ -778,6 +776,26 @@ async def card_stats(cb: CallbackQuery):
         f"⏱ Timer     : <b>{timer_label(quiz.get('timer', DEFAULT_TIMER))}</b>\n"
         f"🔀 Shuffle   : <b>{'Yes' if quiz.get('shuffle') else 'No'}</b>\n"
         f"🆔 ID        : <b>#{qid}</b>"
+    )
+
+
+@router.callback_query(F.data.startswith("card:share:"))
+async def card_share(cb: CallbackQuery):
+    await cb.answer()
+    qid  = int(cb.data.split(":")[2])
+    quiz = await db.get_quiz(qid)
+    if not quiz or quiz["owner_id"] != cb.from_user.id:
+        await cb.message.reply("❌ Not found."); return
+    cnt = await db.count_questions(qid)
+    if cnt == 0:
+        await cb.message.reply("❌ No questions yet. Add some with /addq"); return
+    share_link = f"https://t.me/{BOT_USERNAME}?start=doq_{qid}"
+    title = quiz["title"]
+    await cb.message.reply(
+        "🔗 <b>Share link for «" + title + "»</b>\n\n"
+        "<code>" + share_link + "</code>\n\n"
+        "Anyone who taps this link will start the quiz solo in their own DM.\n"
+        "✅ Copy the link above and share it anywhere!"
     )
 
 
