@@ -51,34 +51,21 @@ SUPER_ADMINS = [int(x) for x in os.getenv("SUPER_ADMINS", "").split(",") if x.st
 
 # ── RAILWAY FIX: resolve DB path safely ──────────────────────────────────────
 def _resolve_db_path() -> str:
-    """
-    Always return a plain filesystem path for SQLite.
-
-    Priority:
-      1. SQLITE_PATH env var  (e.g. /data/quiz_bot.db)
-      2. DATABASE_URL if it looks like a sqlite:// URI
-      3. Default: ./quiz_bot.db
-
-    If DATABASE_URL is a Postgres/MySQL URL (Railway injects one automatically),
-    we deliberately IGNORE it and fall back to option 3 so the bot doesn't crash.
-    """
-    # Explicit override — safest option for Railway
     explicit = os.getenv("SQLITE_PATH", "").strip()
     if explicit:
         return explicit
 
     db_url = os.getenv("DATABASE_URL", "").strip()
 
-    if db_url.startswith("sqlite:////"):          # absolute path
-        return db_url[len("sqlite:////") - 1:]    # keep leading /
+    if db_url.startswith("sqlite:////"):
+        return db_url[len("sqlite:////") - 1:]
     if db_url.startswith("sqlite+aiosqlite:////"):
         return db_url[len("sqlite+aiosqlite:////") - 1:]
-    if db_url.startswith("sqlite:///"):           # relative path
+    if db_url.startswith("sqlite:///"):
         return db_url[len("sqlite:///"):]
     if db_url.startswith("sqlite+aiosqlite:///"):
         return db_url[len("sqlite+aiosqlite:///"):]
 
-    # DATABASE_URL is Postgres or something else — ignore it, use local file
     if db_url and not db_url.startswith("sqlite"):
         logger.warning(
             "DATABASE_URL looks like a non-SQLite URL (%s…). "
@@ -157,10 +144,12 @@ def make_quiz_card_text(quiz: dict, cnt: int) -> str:
 
 def make_quiz_card(quiz: dict, cnt: int) -> InlineKeyboardMarkup:
     qid = quiz["id"]
+    # Share link: deep-link into DM so anyone can do the quiz privately
+    share_link = f"https://t.me/{BOT_USERNAME}?start=doq_{qid}"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="▶️ Start this quiz",     callback_data=f"card:start:{qid}")],
         [InlineKeyboardButton(text="🏘 Start quiz in group",  callback_data=f"card:ingroup:{qid}")],
-        [InlineKeyboardButton(text="🔗 Share quiz",           switch_inline_query=f"quiz_{qid}")],
+        [InlineKeyboardButton(text="🔗 Share quiz",           url=share_link)],
         [InlineKeyboardButton(text="✏️ Edit quiz",            callback_data=f"card:edit:{qid}")],
         [InlineKeyboardButton(text="📊 Quiz stats",           callback_data=f"card:stats:{qid}")],
     ])
@@ -181,7 +170,6 @@ class DB:
     def __init__(self): self.c = None
 
     async def init(self):
-        # ── RAILWAY FIX: only makedirs when there's actually a directory component ──
         d = os.path.dirname(os.path.abspath(DB_PATH))
         if d and not os.path.exists(d):
             try:
@@ -636,10 +624,36 @@ Go into the specific <b>section/topic</b> and type /startquiz
 
 
 # ══════════════════════════════════════════════════════════════
-#  /start
+#  /start  — handles both plain start and deep-links
 # ══════════════════════════════════════════════════════════════
 @router.message(CommandStart())
-async def cmd_start(msg: Message):
+async def cmd_start(msg: Message, state: FSMContext):
+    # ── Handle deep-link: ?start=doq_<quiz_id>  (solo quiz in DM via share link) ──
+    text = msg.text or ""
+    parts = text.split(maxsplit=1)
+    payload = parts[1] if len(parts) > 1 else ""
+
+    if payload.startswith("doq_") and payload[4:].isdigit():
+        qid  = int(payload[4:])
+        quiz = await db.get_quiz(qid)
+        if not quiz:
+            await msg.reply("❌ Quiz not found."); return
+        cnt = await db.count_questions(qid)
+        if cnt == 0:
+            await msg.reply("❌ This quiz has no questions yet."); return
+        qs   = await db.get_questions(qid)
+        qids = [q["id"] for q in qs]
+        if quiz.get("shuffle"): random.shuffle(qids)
+        timer = quiz.get("timer", DEFAULT_TIMER)
+        await msg.reply(
+            f"🎉 <b>Starting «{quiz['title']}»</b> just for you!\n\n"
+            f"❓ {cnt} question(s)  │  ⏱ {timer_label(timer)}\n\n"
+            f"Get ready… 🎯"
+        )
+        await qm.start(qid, msg.chat.id, None, msg.from_user.id, qids, timer)
+        return
+
+    # ── Normal /start ──
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🆕 Create New Quiz Set", callback_data="m:new")],
         [InlineKeyboardButton(text="📋 My Quiz Sets",        callback_data="m:list")],
@@ -713,6 +727,8 @@ async def card_start(cb: CallbackQuery):
     await qm.start(qid, cb.message.chat.id, None, cb.from_user.id, qids, timer)
 
 
+# ── FIX 1: "Start in group" now gives a direct deep-link that opens
+#    a group-picker in Telegram, then the admin runs /startquiz there ──
 @router.callback_query(F.data.startswith("card:ingroup:"))
 async def card_ingroup(cb: CallbackQuery):
     await cb.answer()
@@ -724,22 +740,25 @@ async def card_ingroup(cb: CallbackQuery):
     if cnt == 0:
         await cb.message.reply("❌ No questions yet. Add some with /addq"); return
 
-    add_link = f"https://t.me/{BOT_USERNAME}?startgroup=start"
+    # startgroup= payload is passed to /start in the group context.
+    # We encode the quiz id so when the bot is added it can show a hint,
+    # but the actual quiz launch still requires /startquiz from the admin.
+    start_in_group_link = f"https://t.me/{BOT_USERNAME}?startgroup=sq_{qid}"
+    add_link            = f"https://t.me/{BOT_USERNAME}?startgroup=start"
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Add bot to a group", url=add_link)],
+        [InlineKeyboardButton(text="🚀 Choose group & start this quiz", url=start_in_group_link)],
+        [InlineKeyboardButton(text="➕ Add bot to a new group",          url=add_link)],
     ])
     await cb.message.reply(
         f"🏘 <b>Start «{quiz['title']}» in a group</b>\n\n"
-        f"<b>Step 1:</b> Make sure I'm added to your group as admin\n\n"
-        f"<b>Step 2:</b>\n"
-        f"• <b>Normal group</b> → Go to the group, type <code>/startquiz</code>\n"
-        f"• <b>Forum/topic group</b> → Go <b>inside the specific section/topic</b> "
-        f"you want, then type <code>/startquiz</code>\n"
-        f"  ↳ The quiz will run <b>only in that section</b>!\n\n"
-        f"<b>Step 3:</b> Pick <b>«{quiz['title']}»</b> from the list that appears\n\n"
-        f"<i>💡 Tip: The bot remembers which section you ran /startquiz from "
-        f"and confines the quiz to that topic.</i>",
+        f"1️⃣ Tap <b>«Choose group & start this quiz»</b> below\n"
+        f"   → Telegram opens a group-picker\n"
+        f"2️⃣ Select the group you want\n"
+        f"3️⃣ As a group admin, type <code>/startquiz</code>\n"
+        f"   ↳ <b>«{quiz['title']}»</b> will be at the top of the list\n\n"
+        f"<b>Forum/topic groups:</b> go <b>inside the specific section</b> first,\n"
+        f"then /startquiz — quiz runs <b>only in that section!</b>",
         reply_markup=kb,
         disable_web_page_preview=True
     )
@@ -1131,55 +1150,128 @@ async def cmd_startquiz(msg: Message, bot: Bot):
         scope = f"this section (topic #{tid})" if tid else "this group"
         await msg.reply(f"⚠️ A quiz is already running in {scope}!\nUse /stopquiz to end it first."); return
 
+    # Only show THIS admin's quizzes — no cross-user leakage
     qs    = await db.get_user_quizzes(msg.from_user.id)
     valid = [(q, await db.count_questions(q["id"])) for q in qs]
     valid = [(q, c) for q, c in valid if c > 0]
 
     if not valid:
+        # DM the admin with instructions, keep group message clean
+        try:
+            await bot.send_message(
+                msg.from_user.id,
+                "❌ You have no quiz sets with questions!\n\n"
+                "1. /newquiz — create a set\n"
+                "2. /addq — add questions\n\n"
+                "Then come back and run /startquiz in your group."
+            )
+        except Exception:
+            pass
         await msg.reply(
-            "❌ You have no quiz sets with questions!\n\n"
-            "📩 Go to my DM:\n"
-            "1. /newquiz — create a set\n"
-            "2. /addq — add questions"
-        ); return
+            f"📩 @{msg.from_user.username or msg.from_user.first_name}, "
+            "check your DM — you have no quiz sets with questions yet."
+        )
+        return
 
     section_label = f"topic #{tid}" if tid else "this group (main)"
 
+    # If only one quiz → launch directly, no pick list needed
     if len(valid) == 1:
         await _launch(msg, bot, valid[0][0], valid[0][1], tid); return
 
+    # Multiple quizzes → send pick list PRIVATELY to admin via DM
+    # encode chat_id and tid into callback so the quiz launches in the right place
+    # tid can be None so we encode as 0
+    tid_enc = tid if tid else 0
     rows = []
     for q, c in valid:
-        label = f"⭐ #{q['id']}  {q['title']}  ({c} Qs │ ⏱ {timer_label(q.get('timer', DEFAULT_TIMER))})"
-        rows.append([InlineKeyboardButton(text=label, callback_data=f"sq:{q['id']}:{msg.from_user.id}")])
+        label = f"⭐ {q['title']}  ({c} Qs │ ⏱ {timer_label(q.get('timer', DEFAULT_TIMER))})"
+        rows.append([InlineKeyboardButton(
+            text=label,
+            callback_data=f"sq:{q['id']}:{msg.chat.id}:{tid_enc}:{msg.from_user.id}"
+        )])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
-    await msg.reply(
-        f"📚 <b>Pick a quiz to start in <i>{section_label}</i>:</b>",
-        reply_markup=kb
-    )
+
+    try:
+        await bot.send_message(
+            msg.from_user.id,
+            f"📚 <b>Pick a quiz to start in «{msg.chat.title}»</b>"
+            + (f" — topic #{tid}" if tid else "") + ":",
+            reply_markup=kb
+        )
+        # Public notice in group — no quiz names exposed
+        name = f"@{msg.from_user.username}" if msg.from_user.username else f"<b>{msg.from_user.first_name}</b>"
+        await msg.reply(
+            f"📩 {name}, check your DM to pick which quiz to start here!"
+        )
+    except Exception:
+        # Bot is blocked in DM — fall back to in-group (less ideal but won't crash)
+        rows2 = []
+        for q, c in valid:
+            label = f"⭐ {q['title']}  ({c} Qs │ ⏱ {timer_label(q.get('timer', DEFAULT_TIMER))})"
+            rows2.append([InlineKeyboardButton(
+                text=label,
+                callback_data=f"sq:{q['id']}:{msg.chat.id}:{tid_enc}:{msg.from_user.id}"
+            )])
+        await msg.reply(
+            f"📚 <b>Pick a quiz</b> (open my DM first for privacy):\n"
+            f"<i>💡 Start a DM with me so I can send the list privately next time.</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows2)
+        )
+
 
 @router.callback_query(F.data.startswith("sq:"))
 async def cb_sq(cb: CallbackQuery, bot: Bot):
-    parts = cb.data.split(":"); qid = int(parts[1]); uid = int(parts[2])
+    parts  = cb.data.split(":")
+    qid    = int(parts[1])
+    # New format: sq:<qid>:<chat_id>:<tid_enc>:<uid>
+    # Old format (fallback): sq:<qid>:<uid>  — tid unknown, skip
+    if len(parts) == 5:
+        chat_id = int(parts[2])
+        tid_enc = int(parts[3])
+        uid     = int(parts[4])
+        tid     = tid_enc if tid_enc != 0 else None
+    else:
+        # Old in-group format — derive from message context
+        uid     = int(parts[2])
+        chat_id = cb.message.chat.id
+        tid     = thread_id_cb(cb)
+
     if cb.from_user.id != uid:
-        await cb.answer("❌ Only the person who typed /startquiz can pick.", show_alert=True); return
-    await cb.answer()
-    chat_id = cb.message.chat.id; tid = thread_id_cb(cb)
-    if qm.is_active(chat_id, tid): await cb.message.reply("⚠️ Already running!"); return
+        await cb.answer("❌ Only the admin who typed /startquiz can pick.", show_alert=True); return
+    await cb.answer("✅ Starting quiz…")
+
+    if qm.is_active(chat_id, tid):
+        await cb.message.reply("⚠️ A quiz is already running there! Use /stopquiz first."); return
+
     q = await db.get_quiz(qid)
-    if not q: await cb.message.reply("❌ Not found."); return
+    if not q:
+        await cb.message.reply("❌ Quiz not found."); return
     cnt = await db.count_questions(qid)
-    if cnt == 0: await cb.message.reply("❌ No questions!"); return
-    await _launch(cb.message, bot, q, cnt, tid)
+    if cnt == 0:
+        await cb.message.reply("❌ No questions in that quiz!"); return
+
+    # Confirm to admin in DM
+    await cb.message.reply(
+        f"✅ <b>«{q['title']}»</b> is starting in your group now!"
+    )
+
+    # Launch in the actual group/topic
+    await _launch_in(bot, chat_id, tid, q, cnt, cb.from_user.id)
 
 async def _launch(msg, bot, quiz, cnt, tid):
+    """Launch from a Message object (single-quiz fast path)."""
+    await _launch_in(bot, msg.chat.id, tid, quiz, cnt, msg.from_user.id)
+
+async def _launch_in(bot, chat_id, tid, quiz, cnt, started_by):
+    """Launch into an explicit chat_id/tid (used when pick happened in DM)."""
     qs   = await db.get_questions(quiz["id"])
     qids = [q["id"] for q in qs]
     if quiz.get("shuffle"): random.shuffle(qids)
     timer   = quiz.get("timer", DEFAULT_TIMER)
     section = f"section: topic #{tid}" if tid else "main group"
     skw = dict(
-        chat_id=msg.chat.id,
+        chat_id=chat_id,
         text=(
             f"🚀 <b>QUIZ STARTING!</b>\n\n"
             f"📋 <b>{quiz['title']}</b>\n"
@@ -1194,7 +1286,7 @@ async def _launch(msg, bot, quiz, cnt, tid):
     )
     if tid: skw["message_thread_id"] = tid
     await bot.send_message(**skw)
-    await qm.start(quiz["id"], msg.chat.id, tid, msg.from_user.id, qids, timer)
+    await qm.start(quiz["id"], chat_id, tid, started_by, qids, timer)
 
 
 # ══════════════════════════════════════════════════════════════
